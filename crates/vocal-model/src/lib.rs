@@ -519,14 +519,25 @@ fn validate_rvc_checkpoint_metadata(
         ));
     }
     if let Some(sr) = metadata.get("sr") {
-        let rate = sr.as_u64().or_else(|| {
-            sr.as_str().and_then(|s| {
-                s.trim_end_matches('k')
-                    .parse::<u64>()
-                    .ok()
-                    .map(|x| x * 1000)
-            })
-        });
+        let mut rate = sr.as_u64();
+        if let Some(text) = sr.as_str() {
+            let (digits, explicit_khz) = match text.strip_suffix('k') {
+                Some(digits) => (digits, true),
+                None => (text, false),
+            };
+            if let Ok(value) = digits.parse::<u64>() {
+                // RVC checkpoints use numeric Hz, string Hz, or compact kHz labels.
+                rate = Some(if explicit_khz || value < 1000 {
+                    value.checked_mul(1000).ok_or_else(|| {
+                        ModelError::UnsupportedModel(
+                            "checkpoint sample rate is out of range".into(),
+                        )
+                    })?
+                } else {
+                    value
+                });
+            }
+        }
         if let Some(rate) = rate
             && rate != manifest.sample_rate as u64
         {
@@ -821,6 +832,48 @@ mod tests {
             ],
         }
     }
+    #[test]
+    fn checkpoint_sample_rate_accepts_hz_and_legacy_khz_strings() {
+        let mut manifest = fixture().manifest;
+        manifest.sample_rate = 40_000;
+        for rate in [
+            serde_json::json!(40000),
+            serde_json::json!("40000"),
+            serde_json::json!("40"),
+            serde_json::json!("40k"),
+        ] {
+            validate_rvc_checkpoint_metadata(&manifest, &serde_json::json!({ "sr": rate }))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn checkpoint_sample_rate_rejects_mismatch_and_overflow() {
+        let mut manifest = fixture().manifest;
+        manifest.sample_rate = 40_000;
+        for rate in [
+            serde_json::json!(48000),
+            serde_json::json!("48000"),
+            serde_json::json!("48"),
+            serde_json::json!("48k"),
+        ] {
+            let error =
+                validate_rvc_checkpoint_metadata(&manifest, &serde_json::json!({ "sr": rate }))
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("48000 does not match manifest 40000")
+            );
+        }
+        let error = validate_rvc_checkpoint_metadata(
+            &manifest,
+            &serde_json::json!({ "sr": "18446744073709551615k" }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sample rate is out of range"));
+    }
+
     #[test]
     fn cache_round_trip_preserves_tensor_directory() {
         let package = fixture();
